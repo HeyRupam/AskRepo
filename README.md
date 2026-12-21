@@ -2,12 +2,43 @@
 
 Chat with your GitHub repositories. AskRepo signs you in with GitHub, indexes the code of the repos you pick into a vector database, and answers questions about that code with an LLM, citing the files it used.
 
+## Features
+
+- GitHub OAuth sign-in; the GitHub access token is encrypted before it is stored
+- Repository sync from GitHub, with per-repo indexing status and progress
+- File filtering and chunking, embeddings stored in pgvector
+- Retrieval scoped to a single repository, with a similarity threshold and token budgets for context and history
+- Streaming answers over Server-Sent Events, with the referenced source files
+- Persisted chat sessions per repository (list, rename, delete)
+
 ## How it works
 
 1. **Sign in** with GitHub OAuth. Your access token is stored encrypted.
 2. **Sync** your repositories from GitHub.
 3. **Index** a repository. The backend fetches the file tree, keeps source and config files (skipping lockfiles, build output, `node_modules`, minified bundles and anything over 100 KB), splits them into chunks, embeds them and stores the vectors in Postgres with pgvector. Progress is shown live on the repo card.
 4. **Chat.** Each question is embedded and matched against that repository's chunks only. The best matches are sent to the model along with recent conversation history, and the answer streams back over Server-Sent Events together with the list of referenced files.
+
+### Request flow
+
+```mermaid
+sequenceDiagram
+    participant UI as Next.js client
+    participant API as Spring Boot API
+    participant GH as GitHub API
+    participant DB as PostgreSQL + pgvector
+    participant LLM as OpenAI-compatible API
+
+    UI->>API: POST /api/repos/{id}/index
+    API->>GH: fetch file tree and file contents
+    API->>LLM: embed chunks
+    API->>DB: store vectors
+    UI->>API: POST /api/repos/{id}/chat/stream
+    API->>DB: similarity search (this repo only)
+    API->>LLM: prompt = system + history + retrieved code + question
+    LLM-->>API: token stream
+    API-->>UI: SSE events: meta, token..., done
+    API->>DB: save assistant message with sources
+```
 
 ## Tech stack
 
@@ -61,6 +92,8 @@ Changing `TOKEN_ENCRYPTOR_PASSWORD` or `TOKEN_ENCRYPTOR_SALT` later makes stored
 
 ### 3. Start Postgres
 
+Docker Compose starts only the database (`pgvector/pgvector:pg16`). The backend and client run on your machine.
+
 ```bash
 docker compose up -d
 ```
@@ -87,6 +120,22 @@ npm run dev
 Open `http://localhost:3000`, sign in with GitHub, sync your repositories, click **Index** on one, and once it shows **Ready** click **Chat**.
 
 If the backend is not on `http://localhost:8080`, set `NEXT_PUBLIC_API_BASE_URL` for the client.
+
+## Running the tests
+
+```bash
+cd backend/backend
+./mvnw test
+```
+
+The tests need no database, GitHub or OpenAI access: services are mocked with Mockito, and `src/test/resources/application.properties` supplies dummy settings so the root `.env` is not read.
+
+| Test | Covers |
+|---|---|
+| `RepoControllerTest` | `@WebMvcTest` with the real `SecurityConfig`: authenticated listing, `401` without a session, `409` when indexing is already running |
+| `ChatServiceTest` | blank question rejected, repository not indexed rejected, partial answer saved when the model fails mid-stream |
+| `IndexingServiceTest` | starting an index job while one is running is rejected |
+| `CodeFileFilterTest` | which paths are indexed (lockfiles, `node_modules`, minified and oversized files are skipped) |
 
 ## Configuration
 
